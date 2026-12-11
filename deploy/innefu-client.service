@@ -1,0 +1,29 @@
+# systemd unit for the licensed client service on a Linux VM.
+# Copy to /etc/systemd/system/, then: systemctl daemon-reload && systemctl enable --now innefu-client
+#
+# These settings stop OTHER processes (or a compromised service) from tampering with the license.
+# They do not stop the VM's root user, who can edit this unit. See docs/SECURITY.md.
+[Unit]
+Description=Innefu licensed client service (offline license enforced)
+After=network.target
+
+[Service]
+# Runs as root because the anchor identifier (/sys/class/dmi/id/product_uuid) is root-readable.
+User=root
+WorkingDirectory=/opt/innefu/offline-license-poc
+ExecStart=/opt/innefu/offline-license-poc/.venv/bin/uvicorn client.service:app --host 127.0.0.1 --port 8000
+Restart=on-failure
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadOnlyPaths=/opt/innefu/offline-license-poc
+ReadWritePaths=/var/lib/innefu-license /var/cache/innefu
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

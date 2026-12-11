@@ -1,0 +1,5 @@
+cryptography>=42
+pydantic>=2.5
+fastapi[standard]>=0.110
+sqlalchemy>=2.0
+pytest>=8

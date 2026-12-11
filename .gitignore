@@ -1,0 +1,19 @@
+# Office secrets: NEVER commit
+office_data/
+*.pem
+
+# Generated per office / per client build
+client/trusted_keys.py
+client/manifest.json
+client/manifest.sig
+client/assets/*.enc
+
+# Licenses and requests made while testing
+*.lic
+activation_request.json
+
+# Python
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
