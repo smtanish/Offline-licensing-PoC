@@ -19,7 +19,9 @@ MACHINE_A = {"machine_id": "machine-a", "product_uuid": "uuid-a", "mac": "0a0000
              "hostname": "server-a"}
 MACHINE_B = {"machine_id": "machine-b", "product_uuid": "uuid-b", "mac": "0b0000000002",
              "hostname": "server-b"}
-START = datetime(2026, 12, 11, 9, 0, tzinfo=timezone.utc)
+# Start from the real current time: the client also reads real file timestamps, so a fixed
+# date in the past would (correctly) look like a clock that was moved backwards.
+START = datetime.now(timezone.utc).replace(microsecond=0)
 
 
 class Env:
@@ -42,11 +44,11 @@ class Env:
         return LicenseGuard(paths=paths, public_keys=self.public_keys,
                             raw_components_fn=lambda: self.machine, now_fn=lambda: self.now)
 
-    def issue(self, guard: LicenseGuard, features=("ocr",), days=365, grace=15,
-              name="license.lic") -> Path:
+    def issue(self, guard: LicenseGuard, features=("ocr",), days=90, grace=15,
+              name="license.lic", allow_long=False) -> Path:
         req = guard.create_request()
         _, token = issue_license(self.office, self.registry, req, "Demo Corp", list(features),
-                                 days, grace, now=self.now)
+                                 days, grace, now=self.now, allow_long=allow_long)
         path = self.tmp / name
         path.write_text(token)
         return path

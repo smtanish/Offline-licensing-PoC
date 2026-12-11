@@ -6,11 +6,11 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from client.paths import CLIENT_DIR
+from common.constants import CODE_DIRS, SUSPICIOUS_SUFFIXES
 from common.crypto_utils import sha256_hex
 from common.license_format import LicenseError, split_token
 
 PROJECT_ROOT = CLIENT_DIR.parent
-CODE_DIRS = ("client", "common")
 
 
 def verify_integrity(public_keys: dict[str, Ed25519PublicKey], root: Path = PROJECT_ROOT) -> int:
@@ -38,9 +38,10 @@ def verify_integrity(public_keys: dict[str, Ed25519PublicKey], root: Path = PROJ
             raise LicenseError(f"client file {rel} is missing")
         if sha256_hex(path.read_bytes()) != digest:
             raise LicenseError(f"client file {rel} was modified after the office signed this build")
-    for d in CODE_DIRS:
-        for path in (root / d).glob("*.py"):
-            rel = path.relative_to(root).as_posix()
-            if rel not in files:
-                raise LicenseError(f"unexpected code file {rel} is not part of the signed build")
+    for d in CODE_DIRS:                 # sources, compiled modules and stray bytecode
+        for path in (root / d).iterdir():
+            if path.is_file() and path.suffix in SUSPICIOUS_SUFFIXES:
+                rel = path.relative_to(root).as_posix()
+                if rel not in files:
+                    raise LicenseError(f"unexpected code file {rel} is not part of the signed build")
     return len(files)

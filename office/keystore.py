@@ -1,4 +1,9 @@
-"""Office secrets: the Ed25519 signing key and one AES content key per licensed service."""
+"""Office secrets: the Ed25519 signing key, per-period service keys and the watermark master key.
+
+Service keys are grouped by **data epoch** (a period such as "E1", "E2"). `rotate_epoch` starts a
+new period with fresh keys: data published after that can only be opened by licenses issued for
+the new period, so data copied out during an old period goes stale.
+"""
 import json
 import os
 from dataclasses import dataclass
@@ -21,7 +26,13 @@ class Office:
     home: Path
     kid: str
     signing_key: Ed25519PrivateKey
-    content_keys: dict[str, bytes]     # feature -> 32-byte AES key
+    epoch: str                                  # current data period
+    epochs: dict[str, dict[str, bytes]]         # epoch -> feature -> 32-byte AES key
+    watermark_master: bytes
+
+    @property
+    def content_keys(self) -> dict[str, bytes]:
+        return self.epochs[self.epoch]
 
     @property
     def features(self) -> list[str]:
@@ -41,6 +52,17 @@ def get_passphrase(confirm: bool = False) -> bytes:
 
 def _scrypt_key(passphrase: bytes, salt: bytes) -> bytes:
     return Scrypt(salt=salt, length=32, n=2**15, r=8, p=1).derive(passphrase)
+
+
+def _save_secrets(home: Path, passphrase: bytes, epoch: str,
+                  epochs: dict[str, dict[str, bytes]], watermark_master: bytes) -> None:
+    content = json.dumps({
+        "current_epoch": epoch,
+        "epochs": {e: {f: b64e(k) for f, k in keys.items()} for e, keys in epochs.items()},
+        "watermark_master": b64e(watermark_master)}).encode()
+    salt = os.urandom(16)
+    blob = aead_encrypt(_scrypt_key(passphrase, salt), content, aad=b"office-secrets-v2")
+    (home / "content_keys.enc").write_bytes(salt + blob)
 
 
 def write_trusted_keys(path: Path, kid: str, public_hex: str) -> None:
@@ -68,11 +90,8 @@ def init_office(home: Path, kid: str, features: list[str], passphrase: bytes,
                                     serialization.PrivateFormat.PKCS8,
                                     serialization.BestAvailableEncryption(passphrase))
     (home / f"{kid}.signing.pem").write_bytes(pem)
-
-    content = json.dumps({f: b64e(os.urandom(32)) for f in features}).encode()
-    salt = os.urandom(16)
-    blob = aead_encrypt(_scrypt_key(passphrase, salt), content, aad=b"content-keys")
-    (home / "content_keys.enc").write_bytes(salt + blob)
+    epochs = {"E1": {f: os.urandom(32) for f in features}}
+    _save_secrets(home, passphrase, "E1", epochs, os.urandom(32))
     (home / "office.json").write_text(json.dumps({"kid": kid, "features": features}, indent=2))
 
     public_hex = signing_key.public_key().public_bytes(
@@ -90,8 +109,21 @@ def load_office(home: Path, passphrase: bytes) -> Office:
         signing_key = serialization.load_pem_private_key(
             (home / f"{kid}.signing.pem").read_bytes(), password=passphrase)
         raw = (home / "content_keys.enc").read_bytes()
-        content = aead_decrypt(_scrypt_key(passphrase, raw[:16]), raw[16:], aad=b"content-keys")
+        content = aead_decrypt(_scrypt_key(passphrase, raw[:16]), raw[16:],
+                               aad=b"office-secrets-v2")
     except ValueError:
         raise SystemExit("Wrong office passphrase.")
-    keys = {f: b64d(k) for f, k in json.loads(content).items()}
-    return Office(home=home, kid=kid, signing_key=signing_key, content_keys=keys)
+    data = json.loads(content)
+    epochs = {e: {f: b64d(k) for f, k in keys.items()} for e, keys in data["epochs"].items()}
+    return Office(home=home, kid=kid, signing_key=signing_key, epoch=data["current_epoch"],
+                  epochs=epochs, watermark_master=b64d(data["watermark_master"]))
+
+
+def rotate_epoch(office: Office, passphrase: bytes) -> str:
+    """Start a new data period with fresh service keys. Old periods' keys are kept for records."""
+    number = max(int(e[1:]) for e in office.epochs) + 1
+    new_epoch = f"E{number}"
+    office.epochs[new_epoch] = {f: os.urandom(32) for f in office.features}
+    office.epoch = new_epoch
+    _save_secrets(office.home, passphrase, new_epoch, office.epochs, office.watermark_master)
+    return new_epoch

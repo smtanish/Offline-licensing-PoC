@@ -10,7 +10,9 @@ Order of checks (any failure blocks the service):
   6. clock              not earlier than the issue date or than the latest time seen before
   7. sequence           not older than a license already installed here
   8. expiry             within the validity period (or the grace period)
-  9. service            the service is licensed AND its data can be decrypted with the license
+  9. service            the service is licensed AND its data, for the license's data period,
+                        can be decrypted with the key sealed inside the license
+Deeper inside the service code, client/engine.py runs a second, independent check.
 """
 import platform
 import threading
@@ -23,14 +25,14 @@ from typing import Callable
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from client import machine_key
+from client.assets import ServiceData
 from client.fileprotect import has_immutable_attr, is_writable_mode, make_readonly, make_writable
 from client.fingerprint import choose_anchor, component_hashes, raw_components
 from client.integrity import verify_integrity
 from client.paths import ClientPaths, default_paths
 from client.state import StateStore
 from common.constants import PRODUCT
-from common.crypto_utils import (DecryptionError, aead_decrypt, b64e, open_sealed, sha256_hex,
-                                 x25519_public_raw)
+from common.crypto_utils import DecryptionError, b64e, open_sealed, sha256_hex, x25519_public_raw
 from common.license_format import ActivationRequest, License, LicenseError, verify_license
 
 CLOCK_TOLERANCE = timedelta(minutes=10)
@@ -166,6 +168,7 @@ class LicenseGuard:
                 mkey = machine_key.load(self.paths, anchor_raw)
                 for feature, sealed in lic.asset_keys.items():   # proves it was made for this key
                     open_sealed(mkey, sealed, f"{lic.license_id}|{feature}".encode())
+                open_sealed(mkey, lic.watermark_key, f"{lic.license_id}|watermark".encode())
             except DecryptionError:
                 reason = "license was issued for a different activation request on this machine"
                 self._blocked(store, reason)
@@ -219,32 +222,51 @@ class LicenseGuard:
             return self._status(lic, now)
 
     # ---- services -------------------------------------------------------------------------------
-    def unlock(self, feature: str) -> bytes:
-        """Decrypt a service's data. Works only with a license that contains its sealed key."""
+    def _open_key(self, sealed: dict, label: str) -> bytes:
         lic = self.license
         if lic is None or self._anchor_raw is None:
             raise LicenseError("call check() first")
-        sealed = lic.asset_keys.get(feature)
-        if sealed is None:
-            raise LicenseError(f"no key for service '{feature}' in this license")
-        asset = self.paths.assets_dir / f"{feature}.enc"
-        if not asset.exists():
-            raise LicenseError(f"service data for '{feature}' is missing from this client build")
         try:
             mkey = machine_key.load(self.paths, self._anchor_raw)
-            content_key = open_sealed(mkey, sealed, f"{lic.license_id}|{feature}".encode())
-            return aead_decrypt(content_key, asset.read_bytes(), aad=f"asset|{feature}".encode())
+            return open_sealed(mkey, sealed, f"{lic.license_id}|{label}".encode())
         except DecryptionError:
-            raise LicenseError(f"service data for '{feature}' cannot be decrypted on this machine")
+            raise LicenseError(f"the {label} key in this license cannot be opened on this machine")
 
-    def require(self, feature: str) -> bytes:
-        """Gate for a service: full license check, feature check, then decrypt its data."""
+    def open_service(self, feature: str) -> ServiceData:
+        """Service data for this license's period. Works only if the license holds its sealed key."""
+        if self.license is None:
+            raise LicenseError("call check() first")
+        sealed = self.license.asset_keys.get(feature)
+        if sealed is None:
+            raise LicenseError(f"no key for service '{feature}' in this license")
+        return ServiceData(feature, self.license.data_epoch,
+                           self.paths.assets_dir / f"{feature}.enc", self._open_key(sealed, feature))
+
+    def watermark_key(self) -> bytes:
+        if self.license is None:
+            raise LicenseError("call check() first")
+        return self._open_key(self.license.watermark_key, "watermark")
+
+    def report_tamper(self, reason: str) -> None:
+        """Called by the deeper checks when the main gate passed but should not have."""
+        self._blocked_event("tamper_suspected", reason)
+
+    def _blocked_event(self, event: str, reason: str) -> None:
+        if self._store is None:
+            return
+        try:
+            self._store.audit_append(event, reason, now=self.now_fn())
+        except LicenseError:
+            pass
+
+    def require(self, feature: str) -> ServiceData:
+        """Gate for a service: full license check, feature check, then open its data."""
         with self._lock:
             status = self.check()                                                # 0-8
             if feature not in status.license.features:                          # 9
                 reason = f"service '{feature}' is not included in this license"
                 self._blocked(self._store, reason)
                 raise LicenseError(reason)
-            data = self.unlock(feature)
+            data = self.open_service(feature)
             self._store.audit_append("service", feature, now=self.now_fn())
             return data

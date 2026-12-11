@@ -1,6 +1,6 @@
 """The license key format: a signed JSON payload.
 
-    INNEFU-LIC1.<base64url(JSON payload)>.<base64url(Ed25519 signature)>
+    INNEFU-LIC2.<base64url(JSON payload)>.<base64url(Ed25519 signature)>
 
 The office signs with its private key. The client verifies with the public key built into it,
 so verification needs no network at all.
@@ -40,7 +40,7 @@ class ActivationRequest(BaseModel):
 
 
 class License(BaseModel):
-    format_version: int = 1
+    format_version: int = 2
     license_id: str
     seq: int                         # rises with every re-issue for the same machine
     customer: str
@@ -52,7 +52,9 @@ class License(BaseModel):
     grace_days: int
     kid: str                         # which office key signed it
     binding: MachineBinding
+    data_epoch: str                          # which period's service data this license unlocks
     asset_keys: dict[str, dict[str, str]]   # feature -> content key sealed to the machine key
+    watermark_key: dict[str, str]            # key for stamping outputs, sealed to the machine key
 
 
 def sign_payload(payload: bytes, private_key: Ed25519PrivateKey) -> str:

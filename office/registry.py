@@ -28,6 +28,18 @@ class IssuedLicense(Base):
     token_sha256: Mapped[str] = mapped_column(String(64))
 
 
+class AuditReview(Base):
+    """One reviewed audit report per renewal: lets the office detect a log reset between reviews."""
+    __tablename__ = "audit_reviews"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    license_id: Mapped[str] = mapped_column(String(40))
+    machine: Mapped[str] = mapped_column(String(64), index=True)
+    head: Mapped[str] = mapped_column(String(64))
+    entries: Mapped[int]
+    findings: Mapped[str] = mapped_column(Text)                    # JSON list
+    reviewed_at: Mapped[datetime]
+
+
 class Registry:
     def __init__(self, db_path: Path):
         db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -52,3 +64,19 @@ class Registry:
     def all(self) -> list[IssuedLicense]:
         with Session(self.engine) as db:
             return list(db.scalars(select(IssuedLicense).order_by(IssuedLicense.id)))
+
+    def find(self, license_id: str) -> IssuedLicense | None:
+        with Session(self.engine) as db:
+            return db.scalar(select(IssuedLicense).where(IssuedLicense.license_id == license_id))
+
+    def last_review_head(self, machine: str) -> str | None:
+        with Session(self.engine) as db:
+            return db.scalar(select(AuditReview.head).where(AuditReview.machine == machine)
+                             .order_by(AuditReview.id.desc()).limit(1))
+
+    def record_review(self, license_id: str, machine: str, head: str, entries: int,
+                      findings: list[str], when: datetime) -> None:
+        with Session(self.engine) as db:
+            db.add(AuditReview(license_id=license_id, machine=machine, head=head, entries=entries,
+                               findings=json.dumps(findings), reviewed_at=when))
+            db.commit()

@@ -1,7 +1,7 @@
 """Decorator to protect any Python function with the license.
 
     @licensed("ocr")
-    def read_document(text, asset=None): ...     # `asset` = decrypted service data
+    def read_document(text, service=None): ...    # `service` = the decrypted-on-demand data
 """
 import functools
 
@@ -21,7 +21,7 @@ def licensed(feature: str):
     def decorator(fn):
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
-            asset = get_guard().require(feature)       # raises LicenseError if not allowed
-            return fn(*args, asset=asset, **kwargs)
+            service = get_guard().require(feature)       # raises LicenseError if not allowed
+            return fn(*args, service=service, **kwargs)
         return wrapper
     return decorator

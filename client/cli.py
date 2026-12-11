@@ -3,15 +3,19 @@
     python -m client.cli request                 create activation_request.json for the office
     python -m client.cli install license.lic     verify, install read-only (+ immutable on Linux root)
     python -m client.cli status                  full offline check
-    python -m client.cli run ocr --text "..."    run a licensed service
+    python -m client.cli run ocr --text "..."    run a licensed service (watermarked output file)
     python -m client.cli verify-code             check the client code against the signed manifest
     python -m client.cli audit                   show the tamper-evident audit log
+    python -m client.cli audit-report            export the audit log for the office (renewals)
 """
 import argparse
+import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from client.engine import analyse
+from common import watermark
 from client.guard import LicenseGuard, load_trusted_keys
 from client.integrity import verify_integrity
 from client.paths import ClientPaths, default_paths
@@ -31,8 +35,11 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("run", help="run a licensed service")
     s.add_argument("feature")
     s.add_argument("--text", default="Scanned passport and invoice for account 4471")
+    s.add_argument("--out", type=Path, help="result file (default: outputs/<service>-<time>.json)")
     sub.add_parser("verify-code", help="verify client code integrity")
     sub.add_parser("audit", help="print the audit log")
+    s = sub.add_parser("audit-report", help="export the audit log for the office")
+    s.add_argument("--out", type=Path, default=Path("audit_report.json"))
     a = p.parse_args(argv)
 
     paths = default_paths()
@@ -60,9 +67,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[OK] {lic.license_id} for {lic.customer}: {st.state.upper()}, "
                   f"{st.days_left} days left, services {lic.features}")
         elif a.cmd == "run":
-            data = guard.require(a.feature)
-            result = analyse(data, a.text)
-            print(f"[OK] service '{a.feature}' ran: {result}")
+            service = guard.require(a.feature)
+            result, report = analyse(service, a.text, guard)
+            stamped = watermark.stamp(result, report, guard.license.license_id,
+                                      guard.watermark_key())
+            out = a.out or Path("outputs") / (
+                f"{a.feature}-{datetime.now(timezone.utc):%Y%m%d-%H%M%S-%f}.json")
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(stamped, indent=2, ensure_ascii=False), encoding="utf-8")
+            print(f"[OK] service '{a.feature}' ran (data period {result['data_epoch']}): "
+                  f"matched {result['matched_keywords']}, score {result['score']}")
+            print(f"     watermarked result saved to {out} (license {stamped['license_tag']})")
         elif a.cmd == "verify-code":
             n = verify_integrity(load_trusted_keys())
             print(f"[OK] {n} client files match the office-signed manifest")
@@ -74,8 +89,21 @@ def main(argv: list[str] | None = None) -> int:
             store = StateStore(paths, raw_components()[lic.binding.anchor])
             store.audit_verify()
             for e in store.audit_entries():
-                print(f"{e['ts'][:19]}  {e['event']:<9} {e['detail']}")
+                print(f"{e['ts'][:19]}  {e['event']:<16} {e['detail']}")
             print("[OK] audit chain intact")
+        elif a.cmd == "audit-report":
+            st = guard.check()
+            lic = st.license
+            from client.state import StateStore
+            store = StateStore(paths, guard._anchor_raw)
+            _, head, _ = store.audit_verify()
+            report = {"format": 1, "license_id": lic.license_id, "customer": lic.customer,
+                      "machine": lic.binding.components[lic.binding.anchor],
+                      "generated_at": datetime.now(timezone.utc).isoformat(),
+                      "entries": store.audit_entries(), "head": head}
+            a.out.write_text(json.dumps(report, indent=2))
+            print(f"[OK] audit report with {len(report['entries'])} entries written to {a.out}")
+            print("     Bring it to the office with the renewal request.")
     except LicenseError as e:
         print(f"[BLOCKED] {e}", file=sys.stderr)
         return 1

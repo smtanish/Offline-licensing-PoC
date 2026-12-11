@@ -5,41 +5,40 @@ The office issues a signed **license key**. The client server checks it with no 
 and runs only the services the license allows. The checks are built to resist a customer who has
 **root access to the VM**.
 
-Built with Python, `cryptography` (Ed25519, X25519, AES-256-GCM), Pydantic, FastAPI and
-SQLAlchemy. 28 automated tests; a one-command demo runs 12 tampering attacks, all blocked.
+Built with Python, `cryptography` (Ed25519, X25519, AES-256-GCM, HKDF, HMAC), Pydantic, FastAPI,
+SQLAlchemy and Cython. 35 automated tests; a one-command demo runs 15 tampering attacks and 2
+office-side checks, all passing.
+
+**Technical deep dive:** [docs/TECHNICAL.md](docs/TECHNICAL.md) explains every component, the
+cryptography, the full lifecycle and all the anti-tampering layers.
 
 ## How it works
 
 ```
         OFFICE (holds the private key)          AIR GAP              CLIENT VM (offline, root user)
  +-------------------------------------+                    +-------------------------------------+
- |                                     |  activation_       |  1. client.cli request               |
- |  2. office.cli issue                | <-- request.json --|     machine identifiers (hashed)     |
- |     - checks the request            |     (USB / email)  |     + a new machine public key       |
- |     - seals each service's key to   |                    |                                     |
- |       the machine key               |                    |  3. client.cli install license.lic   |
- |     - signs with Ed25519            | --- license.lic -->|     verify, store read-only +        |
- |     - records it in registry.db     |                    |     immutable, start tamper log      |
- |                                     |                    |                                     |
- |  office_data/ (never leaves office) |                    |  4. every service call: full offline |
- +-------------------------------------+                    |     check, then decrypt service data |
-                                                            +-------------------------------------+
-```
-
-A license key is one line of text:
-
-```
-INNEFU-LIC1.<base64 JSON: customer, services, dates, machine binding, sealed service keys>.<signature>
+ |                                     |  activation_       |  1. client request                   |
+ |  2. office issue (90 days)          | <-- request.json --|     machine identifiers (hashed)     |
+ |     - seals this period's service   |     (USB / email)  |     + a new machine public key       |
+ |       keys to the machine key       |                    |                                     |
+ |     - seals a watermark key         |                    |  3. client install license.lic       |
+ |     - signs with Ed25519            | --- license.lic -->|     verify, read-only + immutable    |
+ |     - records it in registry.db     |                    |                                     |
+ |                                     | <-- audit_report --|  4. every service call: full check,  |
+ |  rotate-keys each data period       | --- update ------->|     decrypt data chunk by chunk,     |
+ |  trace leaked outputs               |                    |     second check, watermark output   |
+ |  office_data/ (never leaves office) |                    |                                     |
+ +-------------------------------------+                    +-------------------------------------+
 ```
 
 ## The four requirements
 
 | Requirement | How this PoC meets it | Details |
 |---|---|---|
-| Works completely offline | Verification uses only the public key built into the client. No network calls, no license server, no time server. Requests and licenses travel as small files. | [docs/OFFLINE.md](docs/OFFLINE.md) |
-| Client has root on the VM | Layered checks: signature, machine binding, code integrity, clock-rollback detection, tamper-evident state and audit log, and service data that is **encrypted** so patching out a check is not enough. | [docs/SECURITY.md](docs/SECURITY.md) |
-| License file immutable | Any change breaks the Ed25519 signature. The installed file is read-only, gets the Linux immutable flag (`chattr +i`) when run as root, and its hash is pinned, so even a swap for another genuine license is caught. | [docs/SECURITY.md](docs/SECURITY.md#3-the-license-file-is-immutable) |
-| Other prevention measures | Signed code manifest, planted-module detection, anti-downgrade sequence numbers, grace period, two state copies, hashed fingerprints, encrypted office keys, systemd hardening. | [docs/SECURITY.md](docs/SECURITY.md) |
+| Works completely offline | Verification uses only the public key built into the client. No network calls, no license server, no time server. Requests, licenses, updates and audit reports travel as files. | [docs/OFFLINE.md](docs/OFFLINE.md) |
+| Client has root on the VM | 19 layers: signature, machine binding, encrypted service data, code integrity, clock-rollback detection, tamper-evident state and audit log, compiled release, short licenses, new keys every data period, chunked decryption, hidden second checks, watermarked outputs, audit reviews. | [docs/SECURITY.md](docs/SECURITY.md) |
+| License file immutable | Any change breaks the Ed25519 signature. The installed file is read-only, gets `chattr +i` on Linux as root, and its hash is pinned, so even a swap for another genuine license is caught. | [docs/SECURITY.md](docs/SECURITY.md#3-the-license-file-is-immutable) |
+| Other prevention measures | See the table in [docs/SECURITY.md](docs/SECURITY.md), section 1, and the honest list of what remains in section 4. | [docs/SECURITY.md](docs/SECURITY.md) |
 
 ## Quick start (Windows PowerShell)
 
@@ -51,8 +50,8 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 
-python -m pytest -q              # 28 passed
-python scripts\demo.py           # full story + 12 attacks, all blocked
+python -m pytest -q              # 35 passed
+python scripts\demo.py           # full story + 15 attacks + 2 office checks
 ```
 
 On Linux or macOS use `source .venv/bin/activate` and `python scripts/demo.py`.
@@ -62,54 +61,70 @@ On Linux or macOS use `source .venv/bin/activate` and `python scripts/demo.py`.
 ```powershell
 # OFFICE: once
 python -m office.cli init                 # asks for a passphrase; creates office_data/
-python -m office.cli build-client         # encrypts service data, signs the client code
+python -m office.cli build-client         # encrypts service data (period E1), signs the client
 
 # CLIENT: on the offline machine
 python -m client.cli request              # writes activation_request.json
 
 # OFFICE
-python -m office.cli issue --request activation_request.json --customer "Demo Corp" --features ocr export --days 365
+python -m office.cli issue --request activation_request.json --customer "Demo Corp" --features ocr export
 
 # CLIENT
 python -m client.cli install license.lic
 python -m client.cli status
-python -m client.cli run ocr --text "scanned passport and invoice"
+python -m client.cli run ocr --text "scanned passport and invoice" --out result.json
 python -m client.cli run gis              # BLOCKED: not in the license
+python -m client.cli audit-report         # for the office, at renewal
 
-# Licensed HTTP service (each request is checked)
+# OFFICE
+python -m office.cli trace result.json            # which license produced it? was it edited?
+python -m office.cli review-audit audit_report.json
+python -m office.cli rotate-keys                  # next data period: then build-client + renewals
+
+# Licensed HTTP service (each request is checked, each result watermarked)
 uvicorn client.service:app --port 8000    # open http://127.0.0.1:8000/docs
 ```
 
-Step-by-step presentation guide: [docs/DEMO.md](docs/DEMO.md).
+## Compiled release (what a customer should receive)
+
+```powershell
+pip install cython
+python scripts\build_release.py           # -> dist\client-release\
+```
+
+Compiles every client and shared module to native code with Cython, removes the `.py` sources,
+signs a manifest of the compiled files, and adds `run_client.py`. Build on the same OS and Python
+version as the customer machine; Windows needs "Build Tools for Visual Studio".
 
 ## Project layout
 
 ```
-common/            shared by both sides: license format, signing, encryption helpers
-office/            OFFICE ONLY: keys, issuing, registry, client build signing
+common/            shared: license format, crypto helpers, watermarking, constants (policy)
+office/            OFFICE ONLY: keys and data periods, issuing, registry, build signing,
+                   forensics (trace outputs, review audit reports)
   assets_src/      plaintext service data (stand-ins for real models and rule sets)
-client/            ships to the customer
+client/            ships to the customer (compiled in a release)
   guard.py         every offline check, in order
+  assets.py        chunked, per-period encrypted service data
+  engine.py        the service logic + hidden second checks and quiet degradation
+  consistency.py   independent second opinion on the license
   fingerprint.py   machine identifiers (Linux, Windows, macOS)
   machine_key.py   per-machine key that service keys are sealed to
   state.py         clock high-water mark (two copies) + chained audit log
-  integrity.py     verifies the client code against the office-signed manifest
+  integrity.py     verifies code and data against the office-signed manifest
   fileprotect.py   read-only + immutable license file
-  service.py       FastAPI service with licensed endpoints
+  service.py       FastAPI service with licensed, watermarked endpoints
   protect.py       @licensed("feature") decorator for any function
-  cli.py           request / install / status / run / verify-code / audit
-scripts/demo.py    one-command demonstration with 12 attacks
+  cli.py           request / install / status / run / verify-code / audit / audit-report
+scripts/demo.py           one-command demonstration
+scripts/build_release.py  compiled client release
 deploy/            hardened systemd unit for a Linux VM
-tests/             28 pytest tests
+tests/             35 pytest tests
 ```
-
-In a real product `office/` and `client/` ship separately. The client must never contain
-`office/` or `office_data/`.
 
 ## Honest limits
 
-Software running on a machine the customer fully controls can never be made perfectly
-tamper-proof. This PoC makes misuse **detectable and expensive**, and makes the service data
-unusable without a genuine license for that machine. [docs/SECURITY.md](docs/SECURITY.md) lists
-what a determined root user could still do and what would close each gap (compiled builds,
-TPM or dongle-held keys, short license periods).
+An expert with root can still, with real reverse-engineering effort, keep using **services they
+paid for** on more machines or for longer **within the current data period**. They cannot unlock
+unpaid services or future data. [docs/SECURITY.md](docs/SECURITY.md) section 4 lists each remaining
+route; removing them needs a TPM or dongle, or a sealed appliance where the customer has no root.

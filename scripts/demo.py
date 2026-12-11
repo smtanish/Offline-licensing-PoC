@@ -1,4 +1,4 @@
-"""One-command demonstration: issue a license, run services, then try 12 attacks.
+"""One-command demonstration: issue a license, run services, then try 15 attacks and 2 office checks.
 
     python scripts/demo.py          (add --keep to keep the demo folder afterwards)
 
@@ -29,7 +29,8 @@ class Demo:
         self.proj = base / "project"
         shutil.copytree(ROOT, self.proj, ignore=shutil.ignore_patterns(
             "office_data", "__pycache__", ".pytest_cache", ".git", "*.enc", "manifest.*",
-            "trusted_keys.py", "*.lic", "activation_request.json", ".venv", "venv"))
+            "trusted_keys.py", "*.lic", "activation_request.json", ".venv", "venv", "dist", "outputs",
+            "*.so", "*.pyd"))
         self.env = dict(os.environ, INNEFU_OFFICE_PASSPHRASE="demo-passphrase",
                         INNEFU_OFFICE_HOME=str(base / "office_data"),
                         INNEFU_LICENSE_HOME=str(base / "client_license"),
@@ -85,9 +86,9 @@ def main() -> int:
         banner("CLIENT (offline): create an activation request")
         d.run("client.cli", "request")
 
-        banner("OFFICE: issue a license for services ocr + export, valid 365 days")
+        banner("OFFICE: issue a license for services ocr + export (90 days, data period E1)")
         d.run("office.cli", "issue", "--request", "activation_request.json", "--customer",
-              "Demo Police HQ", "--features", "ocr", "export", "--days", "365", "--out", "license.lic")
+              "Demo Police HQ", "--features", "ocr", "export", "--out", "license.lic")
         d.run("office.cli", "inspect", "license.lic", show=False)
         token = (d.proj / "license.lic").read_text().strip()
         print(f"License key starts: {token[:70]}...")
@@ -95,8 +96,10 @@ def main() -> int:
         banner("CLIENT (offline): install, check, and use licensed services")
         d.run("client.cli", "install", "license.lic")
         d.run("client.cli", "status")
-        d.run("client.cli", "run", "ocr", "--text", "Scanned passport and invoice")
-        d.run("client.cli", "run", "export", "--text", "Case summary report")
+        d.run("client.cli", "run", "ocr", "--text", "Scanned passport and invoice",
+              "--out", "outputs/ocr-result.json")
+        d.run("client.cli", "run", "export", "--text", "Case summary report",
+              "--out", "outputs/export-result.json")
         original = lic.read_bytes()
 
         banner("ATTACK 1: use a service that was not purchased (gis)")
@@ -185,7 +188,7 @@ def main() -> int:
             g.check()
             g.license.features.append("gis")        # pretend gis is licensed
             try:
-                g.unlock("gis")
+                g.open_service("gis")
             except Exception as e:
                 raise SystemExit(f"[BLOCKED] {e}")
             print("decrypted gis data")""")
@@ -198,11 +201,65 @@ def main() -> int:
 
         banner("ATTACK 12: install an older license again after a renewal")
         d.run("office.cli", "issue", "--request", "activation_request.json", "--customer",
-              "Demo Police HQ", "--features", "ocr", "export", "--days", "730", "--out",
-              "renewal.lic", show=False)
+              "Demo Police HQ", "--features", "ocr", "export", "--out", "renewal.lic", show=False)
         d.run("client.cli", "install", "renewal.lic")
         d.expect_blocked("older license", d.run("client.cli", "install", "other.lic"),
                          "older license")
+
+        banner("ATTACK 13: get a 1-year license to stretch any bypass over a long period")
+        d.expect_blocked("long license refused", d.run(
+            "office.cli", "issue", "--request", "activation_request.json", "--customer",
+            "Demo Police HQ", "--features", "ocr", "--days", "365", "--out", "long.lic"),
+            "exceeds the 92-day policy")
+
+        banner("ATTACK 14: keep using service data copied out during this period")
+        print("  The office starts data period E2: new keys, and the OCR data gains a new record.")
+        src = d.proj / "office" / "assets_src" / "ocr.json"
+        data = json.loads(src.read_text()); data["engine"] = "OCR text analyser v2"
+        data["keywords"].append("visa"); src.write_text(json.dumps(data))
+        d.run("office.cli", "rotate-keys")
+        d.run("office.cli", "build-client")
+        print("  (the update is shipped; the customer still holds the period E1 license)")
+        d.expect_blocked("stale period", d.run("client.cli", "run", "ocr"), "from period E2")
+        print("  After paying, the customer receives a renewal for period E2:")
+        d.run("office.cli", "issue", "--request", "activation_request.json", "--customer",
+              "Demo Police HQ", "--features", "ocr", "export", "--out", "renewal-e2.lic", show=False)
+        d.run("client.cli", "install", "renewal-e2.lic")
+        d.run("client.cli", "run", "ocr", "--text", "visa and passport", "--out", "leaked.json")
+
+        banner("OFFICE CHECK A: a result leaks; trace it, then detect an edited copy")
+        r = d.run("office.cli", "trace", "leaked.json")
+        body = json.loads((d.proj / "leaked.json").read_text(encoding="utf-8"))
+        body["score"] = 1.0
+        (d.proj / "edited.json").write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
+        r2 = d.run("office.cli", "trace", "edited.json")
+        ok = "VALID" in r.stdout and "Demo Police HQ" in r.stdout and "INVALID" in r2.stdout
+        RESULTS.append(("leaked output traced, edit detected", ok))
+        print(f"  -> {'[PASS] traced to the customer; edited copy detected' if ok else '[FAIL]'}")
+
+        banner("OFFICE CHECK B: renewal-time audit review")
+        d.run("client.cli", "audit-report")
+        r = d.run("office.cli", "review-audit", "audit_report.json")
+        ok = "clock went backwards" in r.stdout and "blocked attempt" in r.stdout
+        RESULTS.append(("audit review flags the attempts", ok))
+        print(f"  -> {'[PASS] rollback and blocked attempts flagged' if ok else '[FAIL]'}")
+
+        banner("ATTACK 15: patch out the main gate, then use the license 200 days after expiry")
+        r = d.py("""
+            from datetime import datetime, timedelta, timezone
+            from client.engine import analyse
+            from client.guard import LicenseGuard
+            from client.state import StateStore
+            future = datetime.now(timezone.utc) + timedelta(days=200)
+            LicenseGuard._evaluate = lambda self, lic, prior, seq: self.now_fn()   # gate removed
+            StateStore.save = lambda self, data: None                            # hide traces
+            g = LicenseGuard(verify_code=False, now_fn=lambda: future)
+            result, _ = analyse(g.require("ocr"), "visa and passport", g)
+            if not result["matched_keywords"]:
+                raise SystemExit("[DEGRADED] it ran, but returned nothing useful; "
+                                 "tamper_suspected was logged")
+            print("full results:", result)""")
+        d.expect_blocked("bypassed gate degraded", r, "DEGRADED")
 
         banner("AUDIT LOG (tamper-evident: every install, service use and blocked attempt)")
         d.run("client.cli", "audit")
@@ -221,7 +278,7 @@ def main() -> int:
     for name, ok in RESULTS:
         print(f"  {'[PASS]' if ok else '[FAIL]'}  {name}")
     passed = sum(ok for _, ok in RESULTS)
-    print(f"\n{passed}/{len(RESULTS)} attacks blocked.")
+    print(f"\n{passed}/{len(RESULTS)} checks passed (15 attacks blocked + 2 office checks).")
     return 0 if passed == len(RESULTS) else 1
 
 

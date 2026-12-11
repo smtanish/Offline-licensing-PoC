@@ -6,7 +6,8 @@ import pytest
 from client.engine import analyse
 from client.fileprotect import make_writable
 from client import machine_key
-from common.crypto_utils import DecryptionError, aead_decrypt, b64d, b64e, open_sealed
+from client.assets import ServiceData
+from common.crypto_utils import b64d, b64e, open_sealed
 from common.license_format import LicenseError, verify_license
 from tests.conftest import MACHINE_B
 
@@ -22,7 +23,7 @@ def test_install_check_and_run_licensed_service(env):
     g = installed(env, features=("ocr", "export"))
     st = g.check()
     assert st.state == "active" and st.license.features == ["export", "ocr"]
-    result = analyse(g.require("ocr"), "copy of passport and invoice")
+    result, report = analyse(g.require("ocr"), "copy of passport and invoice", g)
     assert result["engine"] == "OCR text analyser v1"
     assert result["matched_keywords"] == ["passport", "invoice"]
 
@@ -90,12 +91,12 @@ def test_patched_client_still_cannot_decrypt_unlicensed_service(env):
     g.check()
     g.license.features.append("gis")                   # attacker skips the feature check
     with pytest.raises(LicenseError, match="no key for service 'gis'"):
-        g.unlock("gis")
+        g.open_service("gis")
     # Even with the OCR key in hand, the GIS data stays encrypted.
     mkey = machine_key.load(g.paths, env.machine["product_uuid"])
     ocr_key = open_sealed(mkey, g.license.asset_keys["ocr"], f"{g.license.license_id}|ocr".encode())
-    with pytest.raises(DecryptionError):
-        aead_decrypt(ocr_key, (env.assets / "gis.enc").read_bytes(), aad=b"asset|gis")
+    with pytest.raises(LicenseError, match="cannot be decrypted"):
+        ServiceData("gis", g.license.data_epoch, env.assets / "gis.enc", ocr_key).meta()
 
 
 # ---- clock tampering -----------------------------------------------------------------------------
@@ -129,7 +130,7 @@ def test_grace_period_then_expiry(env):
 def test_renewal_replaces_license_but_older_cannot_return(env):
     g = env.guard()
     old = env.issue(g, days=30, name="old.lic")
-    new = env.issue(g, days=365, name="new.lic")
+    new = env.issue(g, days=90, name="new.lic")
     g.install(new)
     with pytest.raises(LicenseError, match="older license"):
         g.install(old)

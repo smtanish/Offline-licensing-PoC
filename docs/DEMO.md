@@ -9,7 +9,7 @@ cd "C:\Users\<you>\Desktop\innefu winter internship\offline-license-poc"
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-python -m pytest -q          # expect: 28 passed
+python -m pytest -q          # expect: 35 passed
 ```
 
 Turn off Wi-Fi for the demo. Everything still works, which is the first point to make.
@@ -21,7 +21,7 @@ python scripts\demo.py
 ```
 
 It copies the project to a temporary folder, plays both roles (office and client), then runs
-12 attacks. What to say as each block scrolls past:
+15 attacks and 2 office-side checks. What to say as each block scrolls past:
 
 | Output block | Point to make |
 |---|---|
@@ -37,9 +37,14 @@ It copies the project to a temporary folder, plays both roles (office and client
 | Attacks 9, 11 | Patching code or planting a module breaks the office-signed code manifest. |
 | Attack 10 | **The key point:** even with every check removed, unpurchased service data cannot be decrypted, because its key is not in the license. |
 | Attack 12 | An older license cannot replace a renewal. |
-| Audit log | Every install, use and blocked attempt, with time, in a tamper-evident chain. |
+| Attack 13 | The office refuses licenses longer than 92 days: any bypass gains at most one short period. |
+| Attack 14 | The office starts a new data period. The old license cannot open the updated data; data copied out earlier lacks the new records. A renewal opens it. |
+| Office check A | A leaked result is traced to the exact license and customer; an edited copy is detected. |
+| Office check B | The renewal-time audit review flags the clock rollback and the blocked attempts. |
+| Attack 15 | The main gate is patched out and the license is 200 days expired: the service still runs, but quietly returns nothing useful and logs `tamper_suspected`. |
+| Audit log | Every install, use, blocked attempt and tamper event, in a tamper-evident chain. |
 
-The run ends with `12/12 attacks blocked`.
+The run ends with `17/17 checks passed`.
 
 ## Part B: live walkthrough on Windows, about 10 minutes
 
@@ -62,8 +67,13 @@ python -m office.cli list                  # the office registry
 # CLIENT
 python -m client.cli install license.lic
 python -m client.cli status
-python -m client.cli run ocr --text "scanned passport and invoice"
+python -m client.cli run ocr --text "scanned passport and invoice" --out result.json
 python -m client.cli run gis               # BLOCKED
+
+# OFFICE: forensics
+python -m office.cli trace result.json     # license + customer, and whether it was edited
+python -m client.cli audit-report
+python -m office.cli review-audit audit_report.json
 ```
 
 Then the HTTP service:
@@ -123,12 +133,26 @@ Use a VirtualBox Ubuntu VM with networking **disabled**.
    clone kept the original UUID; say so, since it shows why hardware binding (TPM or dongle) is
    the next step.
 
+## Part D: show the compiled release
+
+```powershell
+pip install cython
+python scripts\build_release.py
+dir dist\client-release\client        # .pyd files only (.so on Linux): no readable logic
+cd dist\client-release
+python run_client.py verify-code
+```
+
+Point out that the customer receives this folder, not the source. Windows needs "Build Tools for
+Visual Studio" for the compile step; build on the same Python version as the customer.
+
 ## Questions you are likely to get
 
-**Can root not just patch the Python?** Yes, and the PoC says so (docs/SECURITY.md, section 4).
-Patching is detected by the signed manifest. Even a full patch cannot unlock unpurchased
-services, because their data is encrypted and the key is not in the license. Production would
-also ship compiled code.
+**Can root not just patch the code?** The release is compiled, patching is detected by the signed
+manifest, and hidden second checks degrade the output if the main gate is bypassed. Even a full
+patch cannot unlock unpurchased services or the next period's data, because those keys are not
+in the license. An expert could still stretch paid services within a period (docs/SECURITY.md,
+section 4).
 
 **Why not one shared secret key in the client?** Anyone who reads the client could then make
 licenses. With signatures the client holds only a public key, which cannot create licenses.

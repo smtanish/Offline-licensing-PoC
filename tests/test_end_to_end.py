@@ -14,7 +14,8 @@ def copy_project(dst: Path) -> Path:
     proj = dst / "project"
     shutil.copytree(ROOT, proj, ignore=shutil.ignore_patterns(
         "office_data", "__pycache__", ".pytest_cache", ".git", "*.enc", "manifest.*",
-        "trusted_keys.py", "*.lic", "activation_request.json", ".venv", "venv"))
+        "trusted_keys.py", "*.lic", "activation_request.json", ".venv", "venv", "dist", "outputs",
+        "*.so", "*.pyd"))
     return proj
 
 
@@ -35,11 +36,14 @@ def test_full_flow_and_code_tampering(tmp_path):
         assert run(proj, env, "client.cli", "verify-code").returncode == 0
         assert run(proj, env, "client.cli", "request").returncode == 0
         r = run(proj, env, "office.cli", "issue", "--request", "activation_request.json",
-                "--customer", "Demo Corp", "--features", "ocr", "export", "--days", "365")
+                "--customer", "Demo Corp", "--features", "ocr", "export")
         assert r.returncode == 0, r.stderr
         assert run(proj, env, "client.cli", "install", "license.lic").returncode == 0
         assert run(proj, env, "client.cli", "status").returncode == 0
-        assert "OCR text analyser" in run(proj, env, "client.cli", "run", "ocr").stdout
+        r = run(proj, env, "client.cli", "run", "ocr", "--out", "result.json")
+        assert "service 'ocr' ran" in r.stdout, r.stderr
+        r = run(proj, env, "office.cli", "trace", "result.json")      # office traces the output
+        assert "VALID" in r.stdout and "Demo Corp" in r.stdout
         r = run(proj, env, "client.cli", "run", "gis")
         assert r.returncode == 1 and "not included" in r.stderr
 

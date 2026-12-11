@@ -17,3 +17,11 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
+
+# Build outputs and run artefacts
+dist/
+build/
+*.c
+outputs/
+audit_report.json
+leaked.json
